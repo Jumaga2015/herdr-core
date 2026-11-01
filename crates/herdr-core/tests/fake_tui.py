@@ -8,6 +8,8 @@ screen, scrolled by the mouse wheel, with a status row at the bottom.
   --sync           wrap each frame in synchronized output
   --slow MS        wait before redrawing after a wheel notch
   --chatty         keep changing the title, so output never goes quiet
+  --blink MS       repaint a clock on the status row every MS ms
+  --fixed          the wheel moves nothing (like a dialog)
   --no-mouse       never ask for mouse reports
   --working        report status working instead of idle
 """
@@ -25,6 +27,7 @@ view = rows - 1  # the last row is the status row
 offset = 0  # rows scrolled up from the bottom
 wheels = 0
 keys = ""
+ticks = 0
 
 def out(s):
     os.write(1, s.encode())
@@ -41,7 +44,7 @@ def frame():
             thumb = int((top / max(1, len(lines) - view)) * (view - 3))
             row += "┃" if thumb <= i < thumb + 3 else "│"
         body.append(row)
-    status = f"status wheels={wheels} keys={keys}"
+    status = f"status wheels={wheels} keys={keys}" + (f" tick={ticks}" if flag("--blink") else "")
     return "\x1b[H\x1b[2J" + "\r\n".join(body) + f"\x1b[{rows};1H" + status
 
 def draw():
@@ -60,11 +63,16 @@ if not flag("--no-mouse"):
 out("\x1b]7501;state=" + ("working" if flag("--working") else "idle") + "\x1b\\")
 draw()
 pending = b""
+next_tick = time.time()
 try:
     while True:
         ready, _, _ = select.select([fd], [], [], 0.004 if flag("--chatty") else 0.02)
         if flag("--chatty"):
             out(f"\x1b]2;tick {time.time()}\x07")
+        if flag("--blink") and time.time() >= next_tick:
+            ticks += 1
+            next_tick = time.time() + value("--blink", 0) / 1000
+            out(f"\x1b[{rows};1H\x1b[2Kstatus wheels={wheels} keys={keys} tick={ticks}")
         if not ready:
             continue
         pending += os.read(fd, 1024)
@@ -76,7 +84,8 @@ try:
                 if button in (64, 65):
                     wheels += 1
                     step = 1 if button == 64 else -1
-                    offset = min(max(0, offset + step), max(0, len(lines) - view))
+                    if not flag("--fixed"):
+                        offset = min(max(0, offset + step), max(0, len(lines) - view))
                     time.sleep(slow)
                     draw()
                 continue

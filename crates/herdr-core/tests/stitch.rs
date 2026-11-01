@@ -97,6 +97,22 @@ fn slow_redraws_still_stitch() {
 }
 
 #[test]
+fn a_clock_repainting_on_screen_does_not_stall_the_read() {
+    // The limit is 8 s here: a read that waits for a second of silence gives up and says incomplete.
+    let s = session();
+    let history: &[&str] = &["--lines", "50", "--blink", "600"];
+    let dialog: &[&str] = &["--lines", "50", "--blink", "600", "--fixed"];
+    for (flags, whole_history) in [(history, true), (dialog, false)] {
+        let t = app(&s, flags);
+        let r = read(&s, &t);
+        assert_eq!((r["how"].as_str(), r["complete"].as_bool()), (Some("stitched"), Some(true)), "{flags:?}: {r}");
+        let text = r["text"].as_str().unwrap();
+        assert!(if whole_history { whole(text, 50) } else { text.contains("line 050") }, "{flags:?}: {text}");
+        wait_until("view restored", || screen(&s, &t).contains("line 050"));
+    }
+}
+
+#[test]
 fn a_very_slow_app_is_never_called_complete_early_and_is_put_back() {
     let s = session();
     // Slower than a scroll step (120 ms): the first steps show nothing yet.

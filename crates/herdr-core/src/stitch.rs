@@ -143,6 +143,27 @@ fn limit() -> Duration {
     Duration::from_millis(std::env::var("HC_STITCH_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(15_000))
 }
 
+/// A screen that may keep repainting a small region (a clock, a cursor) and
+/// still be at rest: `MAX_PACE` of alike screens, each compared with the first.
+struct Steady {
+    since: Instant,
+    rows: Vec<String>,
+}
+
+impl Steady {
+    fn new(rows: Vec<String>, now: Instant) -> Steady {
+        Steady { since: now, rows }
+    }
+
+    /// Whether the screen has rested for `MAX_PACE`. A different screen starts the wait again.
+    fn settled(&mut self, rows: &[String], now: Instant) -> bool {
+        if !similar(&self.rows, rows) {
+            *self = Steady::new(rows.to_vec(), now);
+        }
+        now.duration_since(self.since) >= MAX_PACE
+    }
+}
+
 /// What a stitched read captured: the rows (history, then the screen), how
 /// many of them are the screen, and whether it reached the top.
 pub struct Capture {
@@ -379,12 +400,26 @@ impl Core {
         }
     }
 
-    /// The screen once a whole `MAX_PACE` passed with nothing printed: every
-    /// queued wheel step has been drawn.
+    /// The screen once a whole `MAX_PACE` passed with nothing printed, or with
+    /// only a small region repainting (a clock, a cursor): every queued wheel
+    /// step has been drawn.
     async fn quiet_page(&self, id: u32, deadline: Instant) -> Option<Vec<String>> {
+        let mut steady: Option<Steady> = None;
         loop {
             let mut quiet = MAX_PACE;
-            if let (rows, true) = self.next_page(id, Instant::now(), &mut quiet, deadline, false).await? {
+            let (rows, over) = self.next_page(id, Instant::now(), &mut quiet, deadline, false).await?;
+            if over {
+                return Some(rows);
+            }
+            // Something printed within the second: was it a different screen?
+            let at_rest = match steady.as_mut() {
+                Some(window) => window.settled(&rows, Instant::now()),
+                None => {
+                    steady = Some(Steady::new(rows.clone(), Instant::now()));
+                    false
+                }
+            };
+            if at_rest {
                 return Some(rows);
             }
         }
@@ -608,6 +643,47 @@ mod tests {
         let mut history = previous.clone();
         assert_eq!(merge_up(&mut history, &previous, &page(&["a", "b", "U2", "U3", "U1"])), Merge::Unaligned);
         assert_eq!(history, previous);
+    }
+
+    #[test]
+    fn a_repainting_clock_does_not_keep_a_screen_from_settling() {
+        let at = |ms: u64, tick: &str| {
+            (Instant::now() + Duration::from_millis(ms), page(&["line 1", "line 2", "line 3", tick]))
+        };
+        let (t0, first) = at(0, "tick 1");
+        let mut steady = Steady::new(first, t0);
+        let (t, rows) = at(600, "tick 2");
+        assert!(!steady.settled(&rows, t), "under a second");
+        let (t, rows) = at(1200, "tick 3");
+        assert!(steady.settled(&rows, t), "a second of the same screen, give or take the clock");
+    }
+
+    #[test]
+    fn a_screen_that_really_changes_starts_the_wait_again() {
+        let t0 = Instant::now();
+        let after = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut steady = Steady::new(page(&["line 1", "line 2", "line 3", "line 4"]), t0);
+        // A queued wheel step lands: nothing alike. The second counts from here.
+        assert!(!steady.settled(&page(&["older", "line 1", "line 2", "line 3"]), after(900)));
+        assert!(!steady.settled(&page(&["older", "line 1", "line 2", "line 3"]), after(1800)));
+        assert!(steady.settled(&page(&["older", "line 1", "line 2", "line 3"]), after(1900)));
+    }
+
+    #[test]
+    fn small_repaints_cannot_add_up_to_a_different_screen() {
+        let t0 = Instant::now();
+        let after = |ms: u64| t0 + Duration::from_millis(ms);
+        let rows = |n: usize| -> Vec<String> {
+            let mut r = page(&["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+            for row in r.iter_mut().take(n) {
+                *row = format!("{:<W$}", "changed");
+            }
+            r
+        };
+        // Each page is alike the one before it, the third is not alike the first.
+        let mut steady = Steady::new(rows(0), t0);
+        assert!(!steady.settled(&rows(2), after(600)));
+        assert!(!steady.settled(&rows(4), after(1200)), "compared with the first page, not the last");
     }
 
     #[test]
